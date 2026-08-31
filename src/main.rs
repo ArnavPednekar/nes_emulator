@@ -1,3 +1,6 @@
 mod cpu;
 use cpu::CPU;
-fn main() {}
+
+fn main() {
+    let _cpu = CPU::new();
+}
