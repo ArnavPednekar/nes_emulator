@@ -1,3 +1,5 @@
+use std::ptr::addr_of;
+
 #[derive(Debug)]
 #[allow(non_camel_case_types)]
 pub enum AddressingMode {
@@ -11,6 +13,21 @@ pub enum AddressingMode {
     Indirect_X,
     Indirect_Y,
     NoneAddressing,
+}
+
+#[allow(dead_code)]
+pub struct StatusFlags;
+
+#[allow(dead_code)]
+impl StatusFlags {
+    pub const CARRY: u8 = 0b0000_0001;
+    pub const ZERO: u8 = 0b0000_0010;
+    pub const INTERRUPT_DISABLE: u8 = 0b0000_0100;
+    pub const DECIMAL: u8 = 0b0000_1000;
+    pub const BREAK: u8 = 0b0001_0000;
+    pub const UNUSED: u8 = 0b0010_0000;
+    pub const OVERFLOW: u8 = 0b0100_0000;
+    pub const NEGATIVE: u8 = 0b1000_0000;
 }
 
 pub struct CPU {
@@ -113,7 +130,7 @@ impl CPU {
         self.register_a = 0;
         self.register_x = 0;
         self.register_y = 0;
-        self.status = 0;
+        self.status = StatusFlags::INTERRUPT_DISABLE | StatusFlags::UNUSED;
         self.pc = self.mem_read_u16(0xFFFC);
     }
 
@@ -155,12 +172,12 @@ impl CPU {
                 0xAA => self.tax(),
                 0xE8 => self.inx(),
                 0x85 => {
-                    self.sta(AddressingMode::ZeroPage);
+                    self.sta(&AddressingMode::ZeroPage);
                     self.pc += 1;
                 }
 
                 0x95 => {
-                    self.sta(AddressingMode::ZeroPage_X);
+                    self.sta(&AddressingMode::ZeroPage_X);
                     self.pc += 1;
                 }
                 0x00 => return,
@@ -168,7 +185,69 @@ impl CPU {
             }
         }
     }
+    fn adc(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let value = self.mem_read(addr);
 
+        let carry_in = if self.status & StatusFlags::CARRY != 0 {
+            1
+        } else {
+            0
+        };
+        let sum = self.register_a as u16 + value as u16 + carry_in as u16;
+
+        let carry_out = sum > 0xFF;
+        let result = sum as u8;
+        let overflow = (result ^ self.register_a) & (result ^ value) & StatusFlags::NEGATIVE != 0;
+
+        self.set_flag(StatusFlags::CARRY, carry_out);
+        self.set_flag(StatusFlags::OVERFLOW, overflow);
+        self.register_a = result;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+    fn and(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let value = self.mem_read(addr);
+        self.register_a = self.register_a & value;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+    fn asl_accumulator(&mut self) {
+        let mut data = self.register_a;
+        self.set_flag(StatusFlags::CARRY, data >> 7 == 1);
+        data <<= 1;
+        self.register_a = data;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    fn asl(&mut self, mode: &AddressingMode) -> u8 {
+        let addr = self.get_operand_address(mode);
+        let mut data = self.mem_read(addr);
+
+        self.set_flag(StatusFlags::CARRY, data >> 7 == 1);
+        data <<= 1;
+        self.mem_write(addr, data);
+        self.update_zero_and_negative_flags(data);
+
+        data
+    }
+    //branch helper i am lazy
+    fn branch(&mut self, condition: bool) {
+        if condition {
+            let jump: i8 = self.mem_read(self.pc) as i8;
+            let jump_addr = self.pc.wrapping_add(1).wrapping_add(jump as u16);
+
+            self.pc = jump_addr;
+        }
+    }
+    fn bit(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+
+        let and_result = self.register_a & data;
+        self.set_flag(StatusFlags::ZERO, and_result == 0);
+        self.set_flag(StatusFlags::NEGATIVE, data & 0b1000_0000 != 0);
+        self.set_flag(StatusFlags::OVERFLOW, data & 0b0100_0000 != 0);
+    }
     fn lda(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
         let value = self.mem_read(addr);
@@ -190,18 +269,17 @@ impl CPU {
         let addr = self.get_operand_address(mode);
         self.mem_write(addr, self.register_a);
     }
-    fn update_zero_and_negative_flags(&mut self, result: u8) {
-        if result == 0 {
-            self.status = self.status | 0b0000_0010;
+    fn set_flag(&mut self, flag: u8, condition: bool) {
+        if condition {
+            self.status |= flag;
         } else {
-            self.status = self.status & 0b1111_1101;
+            self.status &= !flag;
         }
+    }
 
-        if result & 0b1000_0000 != 0 {
-            self.status = self.status | 0b1000_0000;
-        } else {
-            self.status = self.status & 0b0111_1111;
-        }
+    fn update_zero_and_negative_flags(&mut self, result: u8) {
+        self.set_flag(StatusFlags::ZERO, result == 0);
+        self.set_flag(StatusFlags::NEGATIVE, result & StatusFlags::NEGATIVE != 0);
     }
 }
 
