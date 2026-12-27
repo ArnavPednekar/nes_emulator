@@ -1,5 +1,7 @@
 use std::ptr::addr_of;
 
+const STACK: u16 = 0x0100;
+
 #[derive(Debug)]
 #[allow(non_camel_case_types)]
 pub enum AddressingMode {
@@ -37,6 +39,7 @@ pub struct CPU {
     pub pc: u16,
     pub status: u8,
     memory: [u8; 0xFFFF],
+    pub stack_pointer: u8,
 }
 
 impl CPU {
@@ -48,9 +51,18 @@ impl CPU {
             pc: 0,
             status: 0,
             memory: [0; 0xFFFF],
+            stack_pointer: 0,
         }
     }
+    fn stack_push(&mut self, data: u8) {
+        self.mem_write(STACK + self.stack_pointer as u16, data);
+        self.stack_pointer = self.stack_pointer.wrapping_sub(1);
+    }
 
+    fn stack_pop(&mut self) -> u8 {
+        self.stack_pointer = self.stack_pointer.wrapping_add(1);
+        self.mem_read(STACK + self.stack_pointer as u16)
+    }
     fn get_operand_address(&self, mode: &AddressingMode) -> u16 {
         match mode {
             AddressingMode::Immediate => self.pc,
@@ -185,20 +197,59 @@ impl CPU {
             }
         }
     }
+    fn pha(&mut self) {
+        self.stack_push(self.register_a);
+    }
+    // 𓃰
+    fn php(&mut self) {
+        let mut flags = self.status;
+        flags |= StatusFlags::BREAK | StatusFlags::UNUSED;
+        self.stack_push(flags);
+    }
+    fn pla(&mut self) {
+        self.register_a = self.stack_pop();
+        self.update_zero_and_negative_flags(result);
+    }
+    fn plp(&mut self) {
+        self.status = self.stack_pop();
+        self.set_flag(flags::BREAK, false);
+        self.set_flag(flags::UNUSED, true);
+    }
     fn adc(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
-        let value = self.mem_read(addr);
+        let data = self.mem_read(addr);
 
         let carry_in = if self.status & StatusFlags::CARRY != 0 {
             1
         } else {
             0
         };
-        let sum = self.register_a as u16 + value as u16 + carry_in as u16;
+        let sum = self.register_a as u16 + data as u16 + carry_in as u16;
 
         let carry_out = sum > 0xFF;
         let result = sum as u8;
-        let overflow = (result ^ self.register_a) & (result ^ value) & StatusFlags::NEGATIVE != 0;
+        let overflow = (result ^ self.register_a) & (result ^ data) & StatusFlags::NEGATIVE != 0;
+
+        self.set_flag(StatusFlags::CARRY, carry_out);
+        self.set_flag(StatusFlags::OVERFLOW, overflow);
+        self.register_a = result;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+    // i was reading about this insctrction and realised this just adc with inverted bits...
+    fn sbc(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = !self.mem_read(addr); // the ! should be the only change crazy
+
+        let carry_in = if self.status & StatusFlags::CARRY != 0 {
+            1
+        } else {
+            0
+        };
+        let sum = self.register_a as u16 + data as u16 + carry_in as u16;
+
+        let carry_out = sum > 0xFF;
+        let result = sum as u8;
+        let overflow = (result ^ self.register_a) & (result ^ data) & StatusFlags::NEGATIVE != 0;
 
         self.set_flag(StatusFlags::CARRY, carry_out);
         self.set_flag(StatusFlags::OVERFLOW, overflow);
@@ -207,8 +258,8 @@ impl CPU {
     }
     fn and(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
-        let value = self.mem_read(addr);
-        self.register_a = self.register_a & value;
+        let data = self.mem_read(addr);
+        self.register_a = self.register_a & data;
         self.update_zero_and_negative_flags(self.register_a);
     }
     fn asl_accumulator(&mut self) {
@@ -230,6 +281,26 @@ impl CPU {
 
         data
     }
+    fn lsr_accumulator(&mut self) {
+        let mut data = self.register_a;
+        self.set_flag(StatusFlags::CARRY, data & 1 == 1);
+        data >>= 1;
+        self.register_a = data;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    fn lsr(&mut self, mode: &AddressingMode) -> u8 {
+        let addr = self.get_operand_address(mode);
+        let mut data = self.mem_read(addr);
+
+        self.set_flag(StatusFlags::CARRY, data & 1 == 1);
+        data >>= 1;
+        self.mem_write(addr, data);
+        self.update_zero_and_negative_flags(data);
+
+        data
+    }
+
     //branch helper i am lazy
     fn branch(&mut self, condition: bool) {
         if condition {
@@ -239,6 +310,72 @@ impl CPU {
             self.pc = jump_addr;
         }
     }
+    fn rol_accumulator(&mut self) {
+        let mut data = self.register_a;
+        let old_carry = self.status & StatusFlags::CARRY; // 0 or 1
+
+        self.set_flag(StatusFlags::CARRY, data >> 7 == 1);
+        data = (data << 1) | old_carry;
+
+        self.register_a = data;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    fn rol(&mut self, mode: &AddressingMode) -> u8 {
+        let addr = self.get_operand_address(mode);
+        let mut data = self.mem_read(addr);
+        let old_carry = self.status & StatusFlags::CARRY; // 0 or 1
+
+        self.set_flag(StatusFlags::CARRY, data >> 7 == 1);
+        data = (data << 1) | old_carry;
+
+        self.mem_write(addr, data);
+        self.update_zero_and_negative_flags(data);
+
+        data
+    }
+
+    //hmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+    fn ror_accumulator(&mut self) {
+        let mut data = self.register_a;
+        let old_carry = self.status & StatusFlags::CARRY; // 0 or 1
+
+        self.set_flag(StatusFlags::CARRY, data & 1 == 1);
+        data = (data >> 1) | (old_carry << 7);
+
+        self.register_a = data;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+
+    fn ror(&mut self, mode: &AddressingMode) -> u8 {
+        let addr = self.get_operand_address(mode);
+        let mut data = self.mem_read(addr);
+        let old_carry = self.status & StatusFlags::CARRY; // 0 or 1
+
+        self.set_flag(StatusFlags::CARRY, data & 1 == 1);
+        data = (data >> 1) | (old_carry << 7);
+
+        self.mem_write(addr, data);
+        self.update_zero_and_negative_flags(data);
+
+        data
+    }
+    fn rts(&mut self) {
+        let lo = self.stack_pop();
+        let hi /* hello */= self.stack_pop();
+        //why u16 cuz pc takes 2 bytes
+        self.pc = u16::from_le_bytes([lo, hi]).wrapping_add(1);
+    }
+    fn rti(&mut self) {
+        self.status = self.stack_pop();
+        self.set_flag(StatusFlags::BREAK, false);
+        self.set_flag(StatusFlags::UNUSED, true);
+        // i could have made like a helper function for this but lowkey ctrl + c and v exsist
+        let lo = self.stack_pop();
+        let hi = self.stack_pop();
+        self.pc = u16::from_le_bytes([lo, hi]);
+    }
+
     fn bit(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
         let data = self.mem_read(addr);
@@ -248,22 +385,83 @@ impl CPU {
         self.set_flag(StatusFlags::NEGATIVE, data & 0b1000_0000 != 0);
         self.set_flag(StatusFlags::OVERFLOW, data & 0b0100_0000 != 0);
     }
-    fn lda(&mut self, mode: &AddressingMode) {
+    //compair to " register" i should write better code ong
+    fn compare(&mut self, mode: &AddressingMode, compare_with: u8) {
         let addr = self.get_operand_address(mode);
-        let value = self.mem_read(addr);
+        let data = self.mem_read(addr);
 
-        self.register_a = value;
+        self.set_flag(StatusFlags::CARRY, compare_with >= data);
+        self.update_zero_and_negative_flags(compare_with.wrapping_sub(data));
+    }
+    /*decremnt
+    Passenger: "Decrease me there"
+    Driver: "What?"
+    Passenger: "No... leave me alone! Leave me!"
+    Passenger: "Put me down!"
+    Passenger: "Download me there."
+    Driver: "Download where?"
+    Passenger: "Me stay here... bus stop, bus stop. Yes, I stay here—this is home."  */
+    fn dec(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let mut data = self.mem_read(addr);
+        data = data.wrapping_sub(1);
+        self.mem_write(addr, data);
+        self.update_zero_and_negative_flags(data);
+    }
+    // xor btw
+    fn eor(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+        self.register_a ^= data;
+
         self.update_zero_and_negative_flags(self.register_a);
     }
+    fn ora(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+        self.register_a |= data;
 
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+    fn ldx(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+
+        self.register_x = data;
+        self.update_zero_and_negative_flags(self.register_x);
+    }
+    fn ldy(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+
+        self.register_y = data;
+        self.update_zero_and_negative_flags(self.register_y);
+    }
+    fn lda(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let data = self.mem_read(addr);
+
+        self.register_a = data;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
     fn tax(&mut self) {
         self.register_x = self.register_a;
         self.update_zero_and_negative_flags(self.register_x);
     }
-
+    fn inc(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        let mut data = self.mem_read(addr);
+        data = data.wrapping_add(1);
+        self.mem_write(addr, data);
+        self.update_zero_and_negative_flags(data);
+    }
     fn inx(&mut self) {
         self.register_x = self.register_x.wrapping_add(1);
         self.update_zero_and_negative_flags(self.register_x);
+    }
+    fn iny(&mut self) {
+        self.register_y = self.register_y.wrapping_add(1);
+        self.update_zero_and_negative_flags(self.register_y);
     }
     fn sta(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
@@ -276,7 +474,10 @@ impl CPU {
             self.status &= !flag;
         }
     }
-
+    //mans eating five star
+    fn nop(&mut self) {
+        // Do nothing
+    }
     fn update_zero_and_negative_flags(&mut self, result: u8) {
         self.set_flag(StatusFlags::ZERO, result == 0);
         self.set_flag(StatusFlags::NEGATIVE, result & StatusFlags::NEGATIVE != 0);
