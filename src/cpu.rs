@@ -256,6 +256,15 @@ impl CPU {
         self.register_a = result;
         self.update_zero_and_negative_flags(self.register_a);
     }
+    fn sec(&mut self) {
+        self.set_flag(StatusFlags::CARRY, true);
+    }
+    fn sed(&mut self) {
+        self.set_flag(StatusFlags::DECIMAL, true);
+    }
+    fn sei(&mut self) {
+        self.set_flag(StatusFlags::INTERRUPT_DISABLE, true);
+    }
     fn and(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
         let data = self.mem_read(addr);
@@ -444,9 +453,28 @@ impl CPU {
         self.register_a = data;
         self.update_zero_and_negative_flags(self.register_a);
     }
+    fn txa(&mut self) {
+        self.register_a = self.register_y;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
+    fn tya(&mut self) {
+        self.register_a = self.register_y;
+        self.update_zero_and_negative_flags(self.register_a);
+    }
     fn tax(&mut self) {
         self.register_x = self.register_a;
         self.update_zero_and_negative_flags(self.register_x);
+    }
+    fn tay(&mut self) {
+        self.register_y = self.register_a;
+        self.update_zero_and_negative_flags(self.register_y);
+    }
+    fn tsx(&mut self) {
+        self.register_x = self.stack_pointer;
+        self.update_zero_and_negative_flags(self.register_x);
+    }
+    fn txs(&mut self) {
+        self.stack_pointer = self.register_x;
     }
     fn inc(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
@@ -466,6 +494,14 @@ impl CPU {
     fn sta(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
         self.mem_write(addr, self.register_a);
+    }
+    fn stx(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.mem_write(addr, self.register_x);
+    }
+    fn sty(&mut self, mode: &AddressingMode) {
+        let addr = self.get_operand_address(mode);
+        self.mem_write(addr, self.register_y);
     }
     fn set_flag(&mut self, flag: u8, condition: bool) {
         if condition {
