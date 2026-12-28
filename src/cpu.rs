@@ -1,9 +1,8 @@
-use std::ptr::addr_of;
-
 const STACK: u16 = 0x0100;
 
 #[derive(Debug)]
 #[allow(non_camel_case_types)]
+#[allow(dead_code)]
 pub enum AddressingMode {
     Immediate,
     ZeroPage,
@@ -14,7 +13,10 @@ pub enum AddressingMode {
     Absolute_Y,
     Indirect_X,
     Indirect_Y,
-    NoneAddressing,
+    Accumulator,
+    Implied,
+    Relative,
+    Indirect,
 }
 
 #[allow(dead_code)]
@@ -38,7 +40,7 @@ pub struct CPU {
     pub register_y: u8,
     pub pc: u16,
     pub status: u8,
-    memory: [u8; 0xFFFF],
+    memory: [u8; 0x10000],
     pub stack_pointer: u8,
 }
 
@@ -50,7 +52,7 @@ impl CPU {
             register_y: 0,
             pc: 0,
             status: 0,
-            memory: [0; 0xFFFF],
+            memory: [0; 0x10000],
             stack_pointer: 0,
         }
     }
@@ -111,7 +113,18 @@ impl CPU {
                 deref
             }
 
-            AddressingMode::NoneAddressing => {
+            AddressingMode::Relative => self.pc,
+
+            AddressingMode::Indirect => {
+                let ptr = self.mem_read_u16(self.pc);
+                let lo = self.mem_read(ptr);
+                // 6502 bug: JMP ($xxFF) fetches the high byte from $xx00, not $xy00
+                let hi_addr = (ptr & 0xFF00) | (ptr.wrapping_add(1) & 0x00FF);
+                let hi = self.mem_read(hi_addr);
+                (hi as u16) << 8 | (lo as u16)
+            }
+
+            AddressingMode::Accumulator | AddressingMode::Implied => {
                 panic!("mode {:?} is not supported", mode);
             }
         }
@@ -127,7 +140,7 @@ impl CPU {
 
     fn mem_read_u16(&self, pos: u16) -> u16 {
         let lo = self.mem_read(pos) as u16;
-        let hi = self.mem_read(pos + 1) as u16;
+        let hi = self.mem_read(pos.wrapping_add(1)) as u16;
         (hi << 8) | (lo as u16)
     }
 
@@ -143,10 +156,15 @@ impl CPU {
         self.register_x = 0;
         self.register_y = 0;
         self.status = StatusFlags::INTERRUPT_DISABLE | StatusFlags::UNUSED;
+        self.stack_pointer = 0xFD;
         self.pc = self.mem_read_u16(0xFFFC);
     }
 
     pub fn load(&mut self, program: Vec<u8>) {
+        assert!(
+            0x8000 + program.len() <= 0x10000,
+            "program too large to load at 0x8000"
+        );
         self.memory[0x8000..(0x8000 + program.len())].copy_from_slice(&program[..]);
         self.mem_write_u16(0xFFFC, 0x8000);
     }
@@ -165,37 +183,510 @@ impl CPU {
 
     fn run(&mut self) {
         loop {
-            let code = self.mem_read(self.pc);
-            self.pc += 1;
-
-            match code {
-                0xA9 => {
-                    self.lda(&AddressingMode::Immediate);
-                    self.pc += 1;
-                }
-                0xA5 => {
-                    self.lda(&AddressingMode::ZeroPage);
-                    self.pc += 1;
-                }
-                0xAD => {
-                    self.lda(&AddressingMode::Absolute);
-                    self.pc += 2;
-                }
-                0xAA => self.tax(),
-                0xE8 => self.inx(),
-                0x85 => {
-                    self.sta(&AddressingMode::ZeroPage);
-                    self.pc += 1;
-                }
-
-                0x95 => {
-                    self.sta(&AddressingMode::ZeroPage_X);
-                    self.pc += 1;
-                }
-                0x00 => return,
-                _ => todo!(),
+            if self.step() {
+                return;
             }
         }
+    }
+
+    // executes one instruction; returns true only for BRK, which stops run() (the old 0x00 halt)
+    pub fn step(&mut self) -> bool {
+        let opcode_addr = self.pc;
+        let opcode = self.mem_read(self.pc);
+        self.pc = self.pc.wrapping_add(1);
+        //after writing all these opcodes ik why , AI is so goated, this took a peiece of my soul
+        // the amount of times shit has crashed T_T
+        match opcode {
+            0x00 => {
+                self.brk();
+                return true;
+            }
+            0x01 => {
+                self.ora(&AddressingMode::Indirect_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x05 => {
+                self.ora(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x06 => {
+                self.asl(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x08 => self.php(),
+            0x09 => {
+                self.ora(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x0A => self.asl_accumulator(&AddressingMode::Accumulator),
+            0x0D => {
+                self.ora(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x0E => {
+                self.asl(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x10 => self.bpl(&AddressingMode::Relative),
+            0x11 => {
+                self.ora(&AddressingMode::Indirect_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x15 => {
+                self.ora(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x16 => {
+                self.asl(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x18 => self.clc(),
+            0x19 => {
+                self.ora(&AddressingMode::Absolute_Y);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x1D => {
+                self.ora(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x1E => {
+                self.asl(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x20 => self.jsr(),
+            0x21 => {
+                self.and(&AddressingMode::Indirect_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x24 => {
+                self.bit(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x25 => {
+                self.and(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x26 => {
+                self.rol(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x28 => self.plp(),
+            0x29 => {
+                self.and(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x2A => self.rol_accumulator(&AddressingMode::Accumulator),
+            0x2C => {
+                self.bit(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x2D => {
+                self.and(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x2E => {
+                self.rol(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x30 => self.bmi(&AddressingMode::Relative),
+            0x31 => {
+                self.and(&AddressingMode::Indirect_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x35 => {
+                self.and(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x36 => {
+                self.rol(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x38 => self.sec(),
+            0x39 => {
+                self.and(&AddressingMode::Absolute_Y);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x3D => {
+                self.and(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x3E => {
+                self.rol(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x40 => self.rti(),
+            0x41 => {
+                self.eor(&AddressingMode::Indirect_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x45 => {
+                self.eor(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x46 => {
+                self.lsr(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x48 => self.pha(),
+            0x49 => {
+                self.eor(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x4A => self.lsr_accumulator(&AddressingMode::Accumulator),
+            0x4C => self.jmp(&AddressingMode::Absolute),
+            0x4D => {
+                self.eor(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x4E => {
+                self.lsr(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x50 => self.bvc(&AddressingMode::Relative),
+            0x51 => {
+                self.eor(&AddressingMode::Indirect_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x55 => {
+                self.eor(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x56 => {
+                self.lsr(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x58 => self.cli(),
+            0x59 => {
+                self.eor(&AddressingMode::Absolute_Y);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x5D => {
+                self.eor(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x5E => {
+                self.lsr(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x60 => self.rts(),
+            0x61 => {
+                self.adc(&AddressingMode::Indirect_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x65 => {
+                self.adc(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x66 => {
+                self.ror(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x68 => self.pla(),
+            0x69 => {
+                self.adc(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x6A => self.ror_accumulator(&AddressingMode::Accumulator),
+            0x6C => self.jmp(&AddressingMode::Indirect),
+            0x6D => {
+                self.adc(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x6E => {
+                self.ror(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x70 => self.bvs(&AddressingMode::Relative),
+            0x71 => {
+                self.adc(&AddressingMode::Indirect_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x75 => {
+                self.adc(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x76 => {
+                self.ror(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x78 => self.sei(),
+            0x79 => {
+                self.adc(&AddressingMode::Absolute_Y);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x7D => {
+                self.adc(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x7E => {
+                self.ror(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x81 => {
+                self.sta(&AddressingMode::Indirect_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x84 => {
+                self.sty(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x85 => {
+                self.sta(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x86 => {
+                self.stx(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x88 => self.dey(),
+            0x8A => self.txa(),
+            0x8C => {
+                self.sty(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x8D => {
+                self.sta(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x8E => {
+                self.stx(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x90 => self.bcc(&AddressingMode::Relative),
+            0x91 => {
+                self.sta(&AddressingMode::Indirect_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x94 => {
+                self.sty(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x95 => {
+                self.sta(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x96 => {
+                self.stx(&AddressingMode::ZeroPage_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0x98 => self.tya(),
+            0x99 => {
+                self.sta(&AddressingMode::Absolute_Y);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0x9A => self.txs(),
+            0x9D => {
+                self.sta(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xA0 => {
+                self.ldy(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xA1 => {
+                self.lda(&AddressingMode::Indirect_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xA2 => {
+                self.ldx(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xA4 => {
+                self.ldy(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xA5 => {
+                self.lda(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xA6 => {
+                self.ldx(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xA8 => self.tay(),
+            0xA9 => {
+                self.lda(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xAA => self.tax(),
+            0xAC => {
+                self.ldy(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xAD => {
+                self.lda(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xAE => {
+                self.ldx(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xB0 => self.bcs(&AddressingMode::Relative),
+            0xB1 => {
+                self.lda(&AddressingMode::Indirect_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xB4 => {
+                self.ldy(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xB5 => {
+                self.lda(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xB6 => {
+                self.ldx(&AddressingMode::ZeroPage_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xB8 => self.clv(),
+            0xB9 => {
+                self.lda(&AddressingMode::Absolute_Y);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xBA => self.tsx(),
+            0xBC => {
+                self.ldy(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xBD => {
+                self.lda(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xBE => {
+                self.ldx(&AddressingMode::Absolute_Y);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xC0 => {
+                self.cpy(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xC1 => {
+                self.cmp(&AddressingMode::Indirect_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xC4 => {
+                self.cpy(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xC5 => {
+                self.cmp(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xC6 => {
+                self.dec(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xC8 => self.iny(),
+            0xC9 => {
+                self.cmp(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xCA => self.dex(),
+            0xCC => {
+                self.cpy(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xCD => {
+                self.cmp(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xCE => {
+                self.dec(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xD0 => self.bne(&AddressingMode::Relative),
+            0xD1 => {
+                self.cmp(&AddressingMode::Indirect_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xD5 => {
+                self.cmp(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xD6 => {
+                self.dec(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xD8 => self.cld(),
+            0xD9 => {
+                self.cmp(&AddressingMode::Absolute_Y);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xDD => {
+                self.cmp(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xDE => {
+                self.dec(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xE0 => {
+                self.cpx(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xE1 => {
+                self.sbc(&AddressingMode::Indirect_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xE4 => {
+                self.cpx(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xE5 => {
+                self.sbc(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xE6 => {
+                self.inc(&AddressingMode::ZeroPage);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xE8 => self.inx(),
+            0xE9 => {
+                self.sbc(&AddressingMode::Immediate);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xEA => self.nop(),
+            0xEC => {
+                self.cpx(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xED => {
+                self.sbc(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xEE => {
+                self.inc(&AddressingMode::Absolute);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xF0 => self.beq(&AddressingMode::Relative),
+            0xF1 => {
+                self.sbc(&AddressingMode::Indirect_Y);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xF5 => {
+                self.sbc(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xF6 => {
+                self.inc(&AddressingMode::ZeroPage_X);
+                self.pc = self.pc.wrapping_add(1);
+            }
+            0xF8 => self.sed(),
+            0xF9 => {
+                self.sbc(&AddressingMode::Absolute_Y);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xFD => {
+                self.sbc(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            0xFE => {
+                self.inc(&AddressingMode::Absolute_X);
+                self.pc = self.pc.wrapping_add(2);
+            }
+            _ => panic!("unknown opcode {:#04X} at {:#06X}", opcode, opcode_addr),
+        }
+        false
     }
 
     //:D time for pain time to rearrange all the function via time LETSS GOOO
@@ -219,7 +710,7 @@ impl CPU {
         let data = self.mem_read(addr);
 
         self.register_x = data;
-        self.update_zero_and_negative_flags(self.register_a);
+        self.update_zero_and_negative_flags(self.register_x);
     }
     fn stx(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
@@ -242,7 +733,7 @@ impl CPU {
         self.update_zero_and_negative_flags(self.register_x);
     }
     fn txa(&mut self) {
-        self.register_a = self.register_y;
+        self.register_a = self.register_x;
         self.update_zero_and_negative_flags(self.register_a);
     }
     fn tay(&mut self) {
@@ -334,7 +825,7 @@ impl CPU {
         self.update_zero_and_negative_flags(self.register_y);
     }
     // SHIFT:
-    fn asl_accumulator(&mut self) {
+    fn asl_accumulator(&mut self, _mode: &AddressingMode) {
         let mut data = self.register_a;
         self.set_flag(StatusFlags::CARRY, data >> 7 == 1);
         data <<= 1;
@@ -353,7 +844,7 @@ impl CPU {
 
         data
     }
-    fn lsr_accumulator(&mut self) {
+    fn lsr_accumulator(&mut self, _mode: &AddressingMode) {
         let mut data = self.register_a;
         self.set_flag(StatusFlags::CARRY, data & 1 == 1);
         data >>= 1;
@@ -373,7 +864,7 @@ impl CPU {
         data
     }
 
-    fn rol_accumulator(&mut self) {
+    fn rol_accumulator(&mut self, _mode: &AddressingMode) {
         let mut data = self.register_a;
         let old_carry = self.status & StatusFlags::CARRY; // 0 or 1
 
@@ -399,7 +890,7 @@ impl CPU {
     }
 
     //hmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
-    fn ror_accumulator(&mut self) {
+    fn ror_accumulator(&mut self, _mode: &AddressingMode) {
         let mut data = self.register_a;
         let old_carry = self.status & StatusFlags::CARRY; // 0 or 1
 
@@ -477,44 +968,43 @@ impl CPU {
 
     // BRANCH:
     //branch helper i am lazy
-    fn branch(&mut self, condition: bool) {
-        if condition {
-            let jump: i8 = self.mem_read(self.pc) as i8;
-            let jump_addr = self.pc.wrapping_add(1).wrapping_add(jump as u16);
-
-            self.pc = jump_addr;
-        }
+    fn branch(&mut self, condition: bool, mode: &AddressingMode) {
+        let offset_addr = self.get_operand_address(mode);
+        let jump: i8 = self.mem_read(offset_addr) as i8;
+        // negative offsets sign-extend via `as u16`, wrapping_add turns that into a wrap back
+        let offset = if condition { jump as u16 } else { 0 };
+        self.pc = offset_addr.wrapping_add(1).wrapping_add(offset);
     }
-    fn bcc(&mut self) {
-        self.branch(self.status & StatusFlags::CARRY == 0);
-    }
-
-    fn bcs(&mut self) {
-        self.branch(self.status & StatusFlags::CARRY != 0);
+    fn bcc(&mut self, mode: &AddressingMode) {
+        self.branch(self.status & StatusFlags::CARRY == 0, mode);
     }
 
-    fn beq(&mut self) {
-        self.branch(self.status & StatusFlags::ZERO != 0);
+    fn bcs(&mut self, mode: &AddressingMode) {
+        self.branch(self.status & StatusFlags::CARRY != 0, mode);
     }
 
-    fn bne(&mut self) {
-        self.branch(self.status & StatusFlags::ZERO == 0);
+    fn beq(&mut self, mode: &AddressingMode) {
+        self.branch(self.status & StatusFlags::ZERO != 0, mode);
     }
 
-    fn bpl(&mut self) {
-        self.branch(self.status & StatusFlags::NEGATIVE == 0);
+    fn bne(&mut self, mode: &AddressingMode) {
+        self.branch(self.status & StatusFlags::ZERO == 0, mode);
     }
 
-    fn bmi(&mut self) {
-        self.branch(self.status & StatusFlags::NEGATIVE != 0);
+    fn bpl(&mut self, mode: &AddressingMode) {
+        self.branch(self.status & StatusFlags::NEGATIVE == 0, mode);
     }
 
-    fn bvc(&mut self) {
-        self.branch(self.status & StatusFlags::OVERFLOW == 0);
+    fn bmi(&mut self, mode: &AddressingMode) {
+        self.branch(self.status & StatusFlags::NEGATIVE != 0, mode);
     }
 
-    fn bvs(&mut self) {
-        self.branch(self.status & StatusFlags::OVERFLOW != 0);
+    fn bvc(&mut self, mode: &AddressingMode) {
+        self.branch(self.status & StatusFlags::OVERFLOW == 0, mode);
+    }
+
+    fn bvs(&mut self, mode: &AddressingMode) {
+        self.branch(self.status & StatusFlags::OVERFLOW != 0, mode);
     }
     // JUMP:
     fn jmp(&mut self, mode: &AddressingMode) {
@@ -587,25 +1077,25 @@ impl CPU {
         self.set_flag(StatusFlags::CARRY, false);
     }
 
-    fn cld(&mut self) {
-        self.set_flag(StatusFlags::DECIMAL, false);
+    fn sec(&mut self) {
+        self.set_flag(StatusFlags::CARRY, true);
     }
-
     fn cli(&mut self) {
         self.set_flag(StatusFlags::INTERRUPT_DISABLE, false);
     }
 
-    fn clv(&mut self) {
-        self.set_flag(StatusFlags::OVERFLOW, false);
-    }
-    fn sec(&mut self) {
-        self.set_flag(StatusFlags::CARRY, true);
-    }
     fn sei(&mut self) {
         self.set_flag(StatusFlags::INTERRUPT_DISABLE, true);
     }
+    fn cld(&mut self) {
+        self.set_flag(StatusFlags::DECIMAL, false);
+    }
+
     fn sed(&mut self) {
         self.set_flag(StatusFlags::DECIMAL, true);
+    }
+    fn clv(&mut self) {
+        self.set_flag(StatusFlags::OVERFLOW, false);
     }
     // OTHER:
     //mans eating five star
@@ -626,3 +1116,165 @@ impl CPU {
 }
 
 //tests remove later
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn step_n(cpu: &mut CPU, n: usize) {
+        for _ in 0..n {
+            cpu.step();
+        }
+    }
+
+    #[test]
+    fn test_txa_uses_x_register() {
+        let mut cpu = CPU::new();
+        cpu.register_x = 0x12;
+        cpu.register_y = 0x34;
+        cpu.txa();
+        assert_eq!(cpu.register_a, 0x12);
+    }
+
+    #[test]
+    fn test_ldx_sets_flags_from_x_not_a() {
+        let mut cpu = CPU::new();
+        cpu.load(vec![0xA2, 0xFF]); // LDX #$FF
+        cpu.reset();
+        cpu.step();
+        assert_eq!(cpu.register_x, 0xFF);
+        assert_ne!(cpu.status & StatusFlags::NEGATIVE, 0);
+        assert_eq!(cpu.status & StatusFlags::ZERO, 0);
+    }
+
+    #[test]
+    fn test_adc_overflow() {
+        let mut cpu = CPU::new();
+        cpu.load(vec![0x69, 0x50]); // ADC #$50
+        cpu.reset();
+        cpu.register_a = 0x50;
+        cpu.step();
+        assert_eq!(cpu.register_a, 0xA0);
+        assert_ne!(cpu.status & StatusFlags::OVERFLOW, 0);
+        assert_eq!(cpu.status & StatusFlags::CARRY, 0);
+        assert_ne!(cpu.status & StatusFlags::NEGATIVE, 0);
+    }
+
+    #[test]
+    fn test_sbc_overflow_and_borrow() {
+        let mut cpu = CPU::new();
+        cpu.load(vec![0xE9, 0xB0]); // SBC #$B0
+        cpu.reset();
+        cpu.register_a = 0x50;
+        cpu.sec();
+        cpu.step();
+        assert_eq!(cpu.register_a, 0xA0);
+        assert_ne!(cpu.status & StatusFlags::OVERFLOW, 0);
+        assert_eq!(cpu.status & StatusFlags::CARRY, 0);
+    }
+
+    #[test]
+    fn test_asl_accumulator() {
+        let mut cpu = CPU::new();
+        cpu.load(vec![0x0A]); // ASL A
+        cpu.reset();
+        cpu.register_a = 0x81;
+        cpu.step();
+        assert_eq!(cpu.register_a, 0x02);
+        assert_ne!(cpu.status & StatusFlags::CARRY, 0);
+    }
+
+    #[test]
+    fn test_branch_taken_and_not_taken() {
+        // CLC; BCC +2; LDA #$FF; LDA #$42
+        let mut cpu = CPU::new();
+        cpu.load(vec![0x18, 0x90, 0x02, 0xA9, 0xFF, 0xA9, 0x42]);
+        cpu.reset();
+        step_n(&mut cpu, 3);
+        assert_eq!(cpu.register_a, 0x42);
+
+        // SEC; BCC +2 (not taken); LDA #$FF
+        let mut cpu = CPU::new();
+        cpu.load(vec![0x38, 0x90, 0x02, 0xA9, 0xFF]);
+        cpu.reset();
+        step_n(&mut cpu, 3);
+        assert_eq!(cpu.register_a, 0xFF);
+    }
+
+    #[test]
+    fn test_brk_pushes_pc_and_flags_and_vectors() {
+        let mut cpu = CPU::new();
+        cpu.load(vec![0x00]); // BRK
+        cpu.reset();
+        cpu.mem_write(0xFFFE, 0x34);
+        cpu.mem_write(0xFFFF, 0x12);
+        assert!(cpu.step()); // BRK stops run(), like the old 0x00 halt
+        assert_eq!(cpu.pc, 0x1234);
+        assert_eq!(cpu.stack_pointer, 0xFA);
+        assert_eq!(cpu.mem_read(0x01FD), 0x80); // return PC high (0x8002)
+        assert_eq!(cpu.mem_read(0x01FC), 0x02); // return PC low
+        assert_eq!(
+            cpu.mem_read(0x01FB),
+            StatusFlags::INTERRUPT_DISABLE | StatusFlags::UNUSED | StatusFlags::BREAK
+        );
+        assert_ne!(cpu.status & StatusFlags::INTERRUPT_DISABLE, 0);
+    }
+
+    #[test]
+    fn test_jmp_indirect_page_bug() {
+        let mut cpu = CPU::new();
+        cpu.load(vec![0x6C, 0xFF, 0x12]); // JMP ($12FF)
+        cpu.reset();
+        cpu.mem_write(0x12FF, 0x34); // target low byte
+        cpu.mem_write(0x1200, 0x12); // high byte wraps within the page (6502 bug)
+        cpu.mem_write(0x1300, 0x99); // would be the high byte without the bug
+        cpu.step();
+        assert_eq!(cpu.pc, 0x1234);
+    }
+
+    #[test]
+    fn test_jsr_rts() {
+        // JSR $8006; LDA #$01; BRK; LDA #$02; RTS
+        let mut cpu = CPU::new();
+        cpu.load(vec![0x20, 0x06, 0x80, 0xA9, 0x01, 0x00, 0xA9, 0x02, 0x60]);
+        cpu.reset();
+        step_n(&mut cpu, 4);
+        assert_eq!(cpu.register_a, 0x01);
+        assert_eq!(cpu.pc, 0x8005);
+    }
+
+    #[test]
+    fn test_lda_indirect_y() {
+        let mut cpu = CPU::new();
+        cpu.load(vec![0xB1, 0x10]); // LDA ($10),Y
+        cpu.reset();
+        cpu.mem_write(0x10, 0x34);
+        cpu.mem_write(0x11, 0x12);
+        cpu.mem_write(0x1239, 0x77);
+        cpu.register_y = 5;
+        cpu.step();
+        assert_eq!(cpu.register_a, 0x77);
+    }
+
+    #[test]
+    fn test_reset_stack_pointer_and_status() {
+        let mut cpu = CPU::new();
+        cpu.load(vec![0xEA]);
+        cpu.reset();
+        assert_eq!(cpu.stack_pointer, 0xFD);
+        assert_eq!(
+            cpu.status,
+            StatusFlags::INTERRUPT_DISABLE | StatusFlags::UNUSED
+        );
+        assert_eq!(cpu.pc, 0x8000);
+    }
+
+    #[test]
+    fn test_memory_covers_full_64k_and_read_u16_wraps() {
+        let mut cpu = CPU::new();
+        cpu.mem_write(0xFFFF, 0xAB);
+        assert_eq!(cpu.mem_read(0xFFFF), 0xAB);
+        cpu.mem_write(0x0000, 0xCD);
+        assert_eq!(cpu.mem_read_u16(0xFFFF), 0xCDAB);
+    }
+}
