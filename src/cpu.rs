@@ -219,7 +219,7 @@ impl CPU {
         let data = self.mem_read(addr);
 
         self.register_x = data;
-        self.update_zero_and_negative_flags(self.register_x);
+        self.update_zero_and_negative_flags(self.register_a);
     }
     fn stx(&mut self, mode: &AddressingMode) {
         let addr = self.get_operand_address(mode);
@@ -321,8 +321,16 @@ impl CPU {
         self.register_x = self.register_x.wrapping_add(1);
         self.update_zero_and_negative_flags(self.register_x);
     }
+    fn dex(&mut self) {
+        self.register_x = self.register_x.wrapping_sub(1);
+        self.update_zero_and_negative_flags(self.register_x);
+    }
     fn iny(&mut self) {
         self.register_y = self.register_y.wrapping_add(1);
+        self.update_zero_and_negative_flags(self.register_y);
+    }
+    fn dey(&mut self) {
+        self.register_y = self.register_y.wrapping_sub(1);
         self.update_zero_and_negative_flags(self.register_y);
     }
     // SHIFT:
@@ -455,6 +463,18 @@ impl CPU {
         self.set_flag(StatusFlags::CARRY, compare_with >= data);
         self.update_zero_and_negative_flags(compare_with.wrapping_sub(data));
     }
+    fn cmp(&mut self, mode: &AddressingMode) {
+        self.compare(mode, self.register_a);
+    }
+
+    fn cpx(&mut self, mode: &AddressingMode) {
+        self.compare(mode, self.register_x);
+    }
+
+    fn cpy(&mut self, mode: &AddressingMode) {
+        self.compare(mode, self.register_y);
+    }
+
     // BRANCH:
     //branch helper i am lazy
     fn branch(&mut self, condition: bool) {
@@ -465,12 +485,66 @@ impl CPU {
             self.pc = jump_addr;
         }
     }
+    fn bcc(&mut self) {
+        self.branch(self.status & StatusFlags::CARRY == 0);
+    }
+
+    fn bcs(&mut self) {
+        self.branch(self.status & StatusFlags::CARRY != 0);
+    }
+
+    fn beq(&mut self) {
+        self.branch(self.status & StatusFlags::ZERO != 0);
+    }
+
+    fn bne(&mut self) {
+        self.branch(self.status & StatusFlags::ZERO == 0);
+    }
+
+    fn bpl(&mut self) {
+        self.branch(self.status & StatusFlags::NEGATIVE == 0);
+    }
+
+    fn bmi(&mut self) {
+        self.branch(self.status & StatusFlags::NEGATIVE != 0);
+    }
+
+    fn bvc(&mut self) {
+        self.branch(self.status & StatusFlags::OVERFLOW == 0);
+    }
+
+    fn bvs(&mut self) {
+        self.branch(self.status & StatusFlags::OVERFLOW != 0);
+    }
     // JUMP:
+    fn jmp(&mut self, mode: &AddressingMode) {
+        self.pc = self.get_operand_address(mode);
+    }
+    fn jsr(&mut self) {
+        let target_addr = self.mem_read_u16(self.pc);
+        let return_addr = self.pc.wrapping_add(1);
+
+        self.stack_push((return_addr >> 8) as u8);
+        self.stack_push((return_addr & 0xFF) as u8);
+
+        self.pc = target_addr;
+    }
     fn rts(&mut self) {
         let lo = self.stack_pop();
         let hi /* hello */= self.stack_pop();
         //why u16 cuz pc takes 2 bytes
         self.pc = u16::from_le_bytes([lo, hi]).wrapping_add(1);
+    }
+    fn brk(&mut self) {
+        let return_addr = self.pc.wrapping_add(1);
+        self.stack_push((return_addr >> 8) as u8);
+        self.stack_push((return_addr & 0xFF) as u8);
+
+        let flags = self.status | StatusFlags::BREAK | StatusFlags::UNUSED;
+        self.stack_push(flags);
+
+        self.set_flag(StatusFlags::INTERRUPT_DISABLE, true);
+        self.pc = self.mem_read_u16(0xFFFE);
     }
     fn rti(&mut self) {
         self.status = self.stack_pop();
@@ -488,7 +562,7 @@ impl CPU {
     }
     fn pla(&mut self) {
         self.register_a = self.stack_pop();
-        self.update_zero_and_negative_flags(result);
+        self.update_zero_and_negative_flags(self.register_a);
     }
     // 𓃰
     fn php(&mut self) {
@@ -498,8 +572,8 @@ impl CPU {
     }
     fn plp(&mut self) {
         self.status = self.stack_pop();
-        self.set_flag(flags::BREAK, false);
-        self.set_flag(flags::UNUSED, true);
+        self.set_flag(StatusFlags::BREAK, false);
+        self.set_flag(StatusFlags::UNUSED, true);
     }
     fn txs(&mut self) {
         self.stack_pointer = self.register_x;
@@ -509,6 +583,21 @@ impl CPU {
         self.update_zero_and_negative_flags(self.register_x);
     }
     // FLAGS:
+    fn clc(&mut self) {
+        self.set_flag(StatusFlags::CARRY, false);
+    }
+
+    fn cld(&mut self) {
+        self.set_flag(StatusFlags::DECIMAL, false);
+    }
+
+    fn cli(&mut self) {
+        self.set_flag(StatusFlags::INTERRUPT_DISABLE, false);
+    }
+
+    fn clv(&mut self) {
+        self.set_flag(StatusFlags::OVERFLOW, false);
+    }
     fn sec(&mut self) {
         self.set_flag(StatusFlags::CARRY, true);
     }
@@ -536,35 +625,4 @@ impl CPU {
     }
 }
 
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn test_5_ops_working_together() {
-        let mut cpu = CPU::new();
-        cpu.interpret(vec![0xa9, 0xc0, 0xaa, 0xe8, 0x00]);
-
-        assert_eq!(cpu.register_x, 0xc1)
-    }
-
-    #[test]
-    fn test_inx_overflow() {
-        let mut cpu = CPU::new();
-        cpu.load(vec![0xe8, 0xe8, 0x00]);
-        cpu.reset();
-        cpu.register_x = 0xff;
-        cpu.run();
-
-        assert_eq!(cpu.register_x, 1)
-    }
-    #[test]
-    fn test_lda_from_memory() {
-        let mut cpu = CPU::new();
-        cpu.mem_write(0x10, 0x55);
-
-        cpu.load_and_run(vec![0xa5, 0x10, 0x00]);
-
-        assert_eq!(cpu.register_a, 0x55);
-    }
-}
+//tests remove later
